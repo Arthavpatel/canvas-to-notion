@@ -1,14 +1,3 @@
-"""
-Canvas → Notion Assignment Sync
-
-Fetches all assignments (with due dates) from your active Canvas courses and
-upserts them into the 🏁 Academic Planner database in Notion.
-
-- Idempotent: re-running won't create duplicates. We match on a Canvas
-  assignment ID stored in the page title prefix `[canvas:<id>]`.
-- If a page already exists, only Status/Due Date/Course fields are refreshed
-  (your manual edits to Priority, Difficulty, Hours, etc. are preserved).
-"""
 
 from __future__ import annotations
 
@@ -18,16 +7,11 @@ import re
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Iterable
 
 import requests
 
-# --------------------------------------------------------------------------- #
-#  Config (from environment variables — set as GitHub Actions secrets)         #
-# --------------------------------------------------------------------------- #
-
-CANVAS_BASE_URL = os.environ["CANVAS_BASE_URL"].rstrip("/")  # e.g. https://canvas.sfu.ca
+CANVAS_BASE_URL = os.environ["CANVAS_BASE_URL"].rstrip("/")
 CANVAS_TOKEN = os.environ["CANVAS_TOKEN"]
 NOTION_TOKEN = os.environ["NOTION_TOKEN"]
 NOTION_DATA_SOURCE_ID = os.environ.get(
@@ -35,7 +19,7 @@ NOTION_DATA_SOURCE_ID = os.environ.get(
 )
 
 NOTION_API = "https://api.notion.com/v1"
-NOTION_VERSION = "2022-06-28"
+NOTION_VERSION = "2025-09-03"
 
 CANVAS_HEADERS = {"Authorization": f"Bearer {CANVAS_TOKEN}"}
 NOTION_HEADERS = {
@@ -44,9 +28,6 @@ NOTION_HEADERS = {
     "Content-Type": "application/json",
 }
 
-# --------------------------------------------------------------------------- #
-#  Canvas                                                                      #
-# --------------------------------------------------------------------------- #
 
 @dataclass
 class CanvasAssignment:
@@ -54,29 +35,27 @@ class CanvasAssignment:
     name: str
     course_code: str
     course_name: str
-    due_at: str | None        # ISO-8601 with timezone, or None
-    description_text: str     # plaintext, stripped of HTML
+    due_at: str | None
+    description_text: str
     points_possible: float | None
     submitted: bool
     html_url: str
 
 
-def _canvas_get_paginated(path: str, params: dict | None = None) -> list[dict]:
-    """Walk Canvas API pagination using the Link header."""
+def _canvas_get_paginated(path, params=None):
     url = f"{CANVAS_BASE_URL}/api/v1/{path.lstrip('/')}"
     params = {**(params or {}), "per_page": 100}
-    out: list[dict] = []
+    out = []
     while url:
         r = requests.get(url, headers=CANVAS_HEADERS, params=params, timeout=30)
         r.raise_for_status()
         out.extend(r.json())
-        # subsequent pages: Canvas returns a full URL in the Link header
         url = _next_link(r.headers.get("Link", ""))
         params = None
     return out
 
 
-def _next_link(link_header: str) -> str | None:
+def _next_link(link_header):
     for part in link_header.split(","):
         if 'rel="next"' in part:
             m = re.search(r"<([^>]+)>", part)
@@ -85,7 +64,7 @@ def _next_link(link_header: str) -> str | None:
     return None
 
 
-def _strip_html(s: str | None) -> str:
+def _strip_html(s):
     if not s:
         return ""
     s = re.sub(r"<br\s*/?>", "\n", s, flags=re.I)
@@ -95,19 +74,18 @@ def _strip_html(s: str | None) -> str:
     return re.sub(r"\n{3,}", "\n\n", s).strip()
 
 
-def fetch_canvas_assignments() -> list[CanvasAssignment]:
-    print("→ Fetching active Canvas courses…")
+def fetch_canvas_assignments():
+    print("Fetching active Canvas courses...")
     courses = _canvas_get_paginated(
         "courses",
         {"enrollment_state": "active", "include[]": "term"},
     )
-
-    results: list[CanvasAssignment] = []
+    results = []
     for c in courses:
         cid = c["id"]
         name = c.get("name", "")
         code = c.get("course_code", "")
-        print(f"  · {code} — {name}")
+        print(f"  - {code} - {name}")
         assignments = _canvas_get_paginated(
             f"courses/{cid}/assignments",
             {"include[]": "submission", "order_by": "due_at"},
@@ -127,17 +105,14 @@ def fetch_canvas_assignments() -> list[CanvasAssignment]:
                     html_url=a.get("html_url", ""),
                 )
             )
-    print(f"→ Collected {len(results)} assignments across {len(courses)} courses.")
+    print(f"Collected {len(results)} assignments across {len(courses)} courses.")
     return results
 
-# --------------------------------------------------------------------------- #
-#  Notion                                                                      #
-# --------------------------------------------------------------------------- #
 
 CANVAS_TAG_RE = re.compile(r"\[canvas:(\d+)\]")
 
 
-def _notion_request(method: str, path: str, **kwargs) -> dict:
+def _notion_request(method, path, **kwargs):
     for attempt in range(5):
         r = requests.request(
             method, f"{NOTION_API}{path}", headers=NOTION_HEADERS, timeout=30, **kwargs
@@ -152,11 +127,10 @@ def _notion_request(method: str, path: str, **kwargs) -> dict:
     raise RuntimeError(f"Notion {method} {path} failed after retries")
 
 
-def load_existing_notion_pages() -> dict[int, str]:
-    """Return {canvas_id: notion_page_id} for every page already synced."""
-    print("→ Scanning Notion database for previously-synced pages…")
-    out: dict[int, str] = {}
-    payload: dict = {"page_size": 100}
+def load_existing_notion_pages():
+    print("Scanning Notion database for previously-synced pages...")
+    out = {}
+    payload = {"page_size": 100}
     while True:
         data = _notion_request(
             "POST", f"/data_sources/{NOTION_DATA_SOURCE_ID}/query", json=payload
@@ -175,21 +149,17 @@ def load_existing_notion_pages() -> dict[int, str]:
         if not data.get("has_more"):
             break
         payload["start_cursor"] = data["next_cursor"]
-    print(f"→ Found {len(out)} existing Canvas-linked pages.")
+    print(f"Found {len(out)} existing Canvas-linked pages.")
     return out
 
 
-def _status_for(a: CanvasAssignment) -> str:
-    if a.submitted:
-        return "Submitted"
-    if a.due_at and datetime.fromisoformat(a.due_at.replace("Z", "+00:00")) < datetime.now().astimezone():
-        return "Not Started"  # overdue and unsubmitted — leave for you to triage
-    return "Not Started"
+def _status_for(a):
+    return "Submitted" if a.submitted else "Not Started"
 
 
-def _properties_for(a: CanvasAssignment) -> dict:
+def _properties_for(a):
     title = f"[canvas:{a.id}] {a.name}"
-    props: dict = {
+    props = {
         "Item": {"title": [{"text": {"content": title[:200]}}]},
         "Course Code": {"rich_text": [{"text": {"content": a.course_code}}]},
         "Course Name": {"rich_text": [{"text": {"content": a.course_name}}]},
@@ -198,23 +168,17 @@ def _properties_for(a: CanvasAssignment) -> dict:
     }
     if a.due_at:
         props["Due Date"] = {"date": {"start": a.due_at}}
-    if a.points_possible is not None:
-        # Store points as Weightage % only if it looks like a percentage (<= 100)
-        # Otherwise stash in Estimated Study Hours? No — leave Weightage blank
-        # and let user fill course-relative weights manually.
-        pass
     return props
 
 
-def _children_for(a: CanvasAssignment) -> list[dict]:
-    children: list[dict] = [
-        {
+def _children_for(a):
+    children = []
+    if a.html_url:
+        children.append({
             "object": "block",
             "type": "bookmark",
-            "bookmark": {"url": a.html_url} if a.html_url else None,
-        }
-    ] if a.html_url else []
-
+            "bookmark": {"url": a.html_url},
+        })
     if a.points_possible is not None:
         children.append({
             "object": "block",
@@ -223,35 +187,31 @@ def _children_for(a: CanvasAssignment) -> list[dict]:
                 "rich_text": [{"text": {"content": f"Points possible: {a.points_possible}"}}]
             },
         })
-
     if a.description_text:
-        # Notion limits a single rich_text to 2000 chars — chunk it.
         for chunk in _chunks(a.description_text, 1900):
             children.append({
                 "object": "block",
                 "type": "paragraph",
                 "paragraph": {"rich_text": [{"text": {"content": chunk}}]},
             })
-
     return children
 
 
-def _chunks(s: str, n: int) -> Iterable[str]:
+def _chunks(s, n):
     for i in range(0, len(s), n):
         yield s[i : i + n]
 
 
-def create_notion_page(a: CanvasAssignment) -> None:
+def create_notion_page(a):
     body = {
-        "parent": {"data_source_id": NOTION_DATA_SOURCE_ID},
+        "parent": {"type": "data_source_id", "data_source_id": NOTION_DATA_SOURCE_ID},
         "properties": _properties_for(a),
         "children": _children_for(a),
     }
     _notion_request("POST", "/pages", json=body)
 
 
-def update_notion_page(page_id: str, a: CanvasAssignment) -> None:
-    # Only refresh the volatile fields so we don't clobber manual edits.
+def update_notion_page(page_id, a):
     props = _properties_for(a)
     safe_props = {
         k: props[k]
@@ -260,11 +220,8 @@ def update_notion_page(page_id: str, a: CanvasAssignment) -> None:
     }
     _notion_request("PATCH", f"/pages/{page_id}", json={"properties": safe_props})
 
-# --------------------------------------------------------------------------- #
-#  Main                                                                        #
-# --------------------------------------------------------------------------- #
 
-def main() -> int:
+def main():
     assignments = fetch_canvas_assignments()
     existing = load_existing_notion_pages()
 
@@ -276,13 +233,13 @@ def main() -> int:
         if a.id in existing:
             update_notion_page(existing[a.id], a)
             updated += 1
-            print(f"  ↻ {a.course_code}: {a.name}")
+            print(f"  ~ {a.course_code}: {a.name}")
         else:
             create_notion_page(a)
             created += 1
             print(f"  + {a.course_code}: {a.name}")
 
-    print(f"\n✔ Done. created={created}  updated={updated}  skipped_no_due={skipped}")
+    print(f"\nDone. created={created}  updated={updated}  skipped_no_due={skipped}")
     return 0
 
 
