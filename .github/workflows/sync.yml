@@ -1,0 +1,28 @@
+name: Sync Canvas → Notion
+
+on:
+  schedule:
+    # Every 6 hours. Adjust to taste; cron is UTC.
+    - cron: "0 */6 * * *"
+  workflow_dispatch: {}   # lets you trigger manually from the Actions tab
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - run: pip install -r requirements.txt
+
+      - name: Run sync
+        env:
+          CANVAS_BASE_URL: ${{ secrets.CANVAS_BASE_URL }}
+          CANVAS_TOKEN:    ${{ secrets.CANVAS_TOKEN }}
+          NOTION_TOKEN:    ${{ secrets.NOTION_TOKEN }}
+          NOTION_DATA_SOURCE_ID: ${{ secrets.NOTION_DATA_SOURCE_ID }}
+        run: python sync.py
